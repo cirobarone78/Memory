@@ -17,6 +17,7 @@ import { formatHostForUrl } from '../../shared/worker-utils.js';
 import {
   ensureBun,
   ensureUv,
+  ensureTreeSitterCliBinary,
   installPluginDependencies,
   writeInstallMarker,
   isInstallCurrent,
@@ -715,7 +716,10 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
 
   const baseFlags = ['install', '--omit=dev', '--ignore-scripts'];
   const strictResult = await runNpmStrict(marketplaceDir, baseFlags);
-  if (strictResult.code === 0) return;
+  if (strictResult.code === 0) {
+    warnMarketplaceTreeSitterCliIfUnavailable(summary, marketplaceDir);
+    return;
+  }
 
   if (strictResult.timedOut) {
     installerError(ErrorSeverity.ABORT, {
@@ -747,6 +751,7 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
       message: 'tree-sitter peer-dep ERESOLVE was resolved with the --legacy-peer-deps fallback. Benign for the marketplace install; re-evaluate when tree-sitter peer ranges change.',
       remediation: 'No action required.',
     });
+    warnMarketplaceTreeSitterCliIfUnavailable(summary, marketplaceDir);
     return;
   }
 
@@ -756,6 +761,16 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
     cause: new Error(`npm install --legacy-peer-deps still failed (exit ${legacyResult.code}): ERESOLVE`),
     details: legacyResult.stderr.slice(0, 4000),
   }, summary);
+}
+
+export function warnMarketplaceTreeSitterCliIfUnavailable(summary: InstallSummary, marketplaceDir: string): void {
+  const treeSitter = ensureTreeSitterCliBinary(marketplaceDir);
+  if (treeSitter.status !== 'unavailable') return;
+  summary.warnings.push({
+    component: 'marketplace-tree-sitter-cli',
+    message: `tree-sitter-cli binary provisioning unavailable: ${treeSitter.detail ?? 'unknown error'}`,
+    remediation: 'Smart-explore may use a PATH tree-sitter binary if available.',
+  });
 }
 
 function mergeSettings(updates: Record<string, string>): boolean {
