@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -9,7 +9,11 @@ import {
   isInstallCurrent,
   platformBunRemediation,
   platformUvRemediation,
+  ensureTreeSitterCliBinary,
+  installPluginDependencies,
 } from '../src/npx-cli/install/setup-runtime';
+import { warnMarketplaceTreeSitterCliIfUnavailable } from '../src/npx-cli/commands/install';
+import type { InstallSummary } from '../src/npx-cli/install/error-reporter';
 
 const SETUP_RUNTIME_SOURCE_PATH = join(import.meta.dir, '..', 'src', 'npx-cli', 'install', 'setup-runtime.ts');
 const SHARED_SPAWN_SOURCE_PATH = join(import.meta.dir, '..', 'src', 'shared', 'spawn.ts');
@@ -165,6 +169,136 @@ describe('setup-runtime Windows spawn hygiene', () => {
     expect(source).toContain('lookupWindowsCommand(command)');
     expect(sharedSpawnSource).toContain("spawnSync('where', [command]");
     expect(sharedSpawnSource).toContain('windowsHide: true');
+  });
+});
+
+describe('tree-sitter-cli provisioning', () => {
+  let tempDir: string;
+
+  function summaryWithWarnings(): InstallSummary {
+    return { warnings: [] } as unknown as InstallSummary;
+  }
+
+  beforeEach(() => {
+    tempDir = join(tmpdir(), `tree-sitter-cli-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(join(tempDir, 'node_modules', 'tree-sitter-cli'), { recursive: true });
+    writeFileSync(join(tempDir, 'node_modules', 'tree-sitter-cli', 'package.json'), '{}');
+  });
+
+  afterEach(() => rmSync(tempDir, { recursive: true, force: true }));
+
+  it('provisions an absent binary by running the package install script', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    writeFileSync(join(pkgDir, 'install.js'), "require('fs').writeFileSync('tree-sitter', '')");
+    expect(ensureTreeSitterCliBinary(tempDir).status).toBe('provisioned');
+    expect(existsSync(join(pkgDir, 'tree-sitter'))).toBe(true);
+  });
+
+  it('skips provisioning when the binary is already present', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    writeFileSync(join(pkgDir, 'tree-sitter'), '');
+    expect(ensureTreeSitterCliBinary(tempDir)).toEqual({ status: 'present' });
+  });
+
+  it('does not escape targetDir when an ancestor node_modules has tree-sitter-cli', () => {
+    const ancestorRoot = join(tempDir, 'ancestor');
+    const targetDir = join(ancestorRoot, 'child', 'target');
+    const ancestorPkgDir = join(ancestorRoot, 'node_modules', 'tree-sitter-cli');
+    mkdirSync(join(targetDir, 'node_modules'), { recursive: true });
+    mkdirSync(ancestorPkgDir, { recursive: true });
+    writeFileSync(join(ancestorPkgDir, 'package.json'), '{}');
+    writeFileSync(join(ancestorPkgDir, 'tree-sitter'), '');
+    const result = ensureTreeSitterCliBinary(targetDir);
+    expect(result.status).toBe('unavailable');
+    expect(result.detail).toContain(join(targetDir, 'node_modules', 'tree-sitter-cli'));
+  });
+
+  it('returns unavailable for a malformed package path without throwing', () => {
+    const target = join(tempDir, 'node_modules');
+    rmSync(join(target, 'tree-sitter-cli'), { recursive: true, force: true });
+    writeFileSync(join(target, 'tree-sitter-cli'), 'not a directory');
+    const result = ensureTreeSitterCliBinary(tempDir);
+    expect(() => ensureTreeSitterCliBinary(tempDir)).not.toThrow();
+    expect(result.status).toBe('unavailable');
+    expect(result.detail).toContain('not a directory');
+  });
+
+  it('returns unavailable when the package install script is missing', () => {
+    mkdirSync(join(tempDir, 'node_modules', 'tree-sitter-cli', 'tree-sitter'));
+    const result = ensureTreeSitterCliBinary(tempDir);
+    expect(result.status).toBe('unavailable');
+    expect(result.detail).toContain('install script not found');
+  });
+
+  it('returns unavailable when install exits 0 without producing a binary', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    writeFileSync(join(pkgDir, 'install.js'), 'process.exit(0)');
+    const result = ensureTreeSitterCliBinary(tempDir);
+    expect(result.status).toBe('unavailable');
+    expect(result.detail).toContain('without producing a binary');
+  });
+
+  it('returns unavailable when install exits non-zero', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    writeFileSync(join(pkgDir, 'install.js'), 'process.exit(2)');
+    const result = ensureTreeSitterCliBinary(tempDir);
+    expect(result.status).toBe('unavailable');
+    expect(result.detail).toContain('exited with 2');
+  });
+
+  it('returns unavailable when install times out', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    writeFileSync(join(pkgDir, 'install.js'), 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)');
+    const previous = process.env.CLAUDE_MEM_INSTALL_TIMEOUT_MS;
+    process.env.CLAUDE_MEM_INSTALL_TIMEOUT_MS = '10';
+    try {
+      const result = ensureTreeSitterCliBinary(tempDir);
+      expect(result.status).toBe('unavailable');
+      expect(result.detail).toContain('timed out after 10ms');
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_MEM_INSTALL_TIMEOUT_MS;
+      else process.env.CLAUDE_MEM_INSTALL_TIMEOUT_MS = previous;
+    }
+  });
+
+  it('installPluginDependencies resolves when the local tree-sitter-cli package lacks install.js and a binary', async () => {
+    const bunPath = join(tempDir, process.platform === 'win32' ? 'fake-bun.cmd' : 'fake-bun');
+    writeFileSync(join(tempDir, 'package.json'), JSON.stringify({ dependencies: { 'tree-sitter-cli': '1.0.0' } }));
+    if (process.platform === 'win32') {
+      writeFileSync(bunPath, '@echo off\r\nexit /b 0\r\n');
+    } else {
+      writeFileSync(bunPath, '#!/bin/sh\nexit 0\n');
+      chmodSync(bunPath, 0o755);
+    }
+    await expect(installPluginDependencies(tempDir, bunPath)).resolves.toBeUndefined();
+  });
+
+  it('adds an actionable marketplace warning when provisioning is unavailable', () => {
+    const summary = summaryWithWarnings();
+    warnMarketplaceTreeSitterCliIfUnavailable(summary, tempDir);
+    expect(summary.warnings).toEqual([
+      expect.objectContaining({
+        component: 'marketplace-tree-sitter-cli',
+        remediation: 'Smart-explore may use a PATH tree-sitter binary if available.',
+      }),
+    ]);
+  });
+
+  it('does not add a marketplace warning when the binary is already present', () => {
+    const pkgDir = join(tempDir, 'node_modules', 'tree-sitter-cli');
+    const summary = summaryWithWarnings();
+    writeFileSync(join(pkgDir, 'tree-sitter'), '');
+    warnMarketplaceTreeSitterCliIfUnavailable(summary, tempDir);
+    expect(summary.warnings).toEqual([]);
+  });
+
+  it('retains ignore-scripts and wires the marketplace warning helper into both success paths', () => {
+    const source = readFileSync(SETUP_RUNTIME_SOURCE_PATH, 'utf-8');
+    const installSource = readFileSync(join(import.meta.dir, '..', 'src', 'npx-cli', 'commands', 'install.ts'), 'utf-8');
+    expect(source).toContain('--frozen-lockfile --ignore-scripts');
+    expect(installSource).toContain("['install', '--omit=dev', '--ignore-scripts']");
+    expect(source).toContain('ensureTreeSitterCliBinary(targetDir)');
+    expect(installSource.match(/warnMarketplaceTreeSitterCliIfUnavailable\(summary, marketplaceDir\)/g)).toHaveLength(2);
   });
 });
 

@@ -1,20 +1,71 @@
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { exec, execSync, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createRequire } from 'module';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { homedir } from 'os';
 import { ErrorSeverity } from './error-taxonomy.js';
 import { installerError, type InstallSummary } from './error-reporter.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { buildSpawnSyncInvocation, lookupWindowsCommand } from '../../shared/spawn.js';
+import { selectTreeSitterBinary } from '../../shared/tree-sitter-binary.js';
 import { IS_WINDOWS } from '../utils/paths.js';
 import { parseJsonWithBom } from '../../shared/atomic-json.js';
 
-const INSTALL_TIMEOUT_MS = (() => {
+function installTimeoutMs(): number {
   const override = process.env.CLAUDE_MEM_INSTALL_TIMEOUT_MS;
   if (override && Number.isFinite(Number(override))) return Number(override);
   return 5 * 60 * 1000;
-})();
+}
+
+type TreeSitterCliStatus = { status: 'present' | 'provisioned' | 'unavailable'; detail?: string };
+
+export function ensureTreeSitterCliBinary(targetDir: string): TreeSitterCliStatus {
+  try {
+    const pkgDir = join(targetDir, 'node_modules', 'tree-sitter-cli');
+    if (!existsSync(pkgDir)) {
+      return { status: 'unavailable', detail: `tree-sitter-cli package not found under target directory: ${pkgDir}` };
+    }
+    if (!statSync(pkgDir).isDirectory()) {
+      return { status: 'unavailable', detail: `tree-sitter-cli path is not a directory: ${pkgDir}` };
+    }
+    if (selectTreeSitterBinary(pkgDir)) return { status: 'present' };
+
+    const installScript = join(pkgDir, 'install.js');
+    if (!existsSync(installScript)) {
+      return { status: 'unavailable', detail: `tree-sitter-cli install script not found: ${installScript}` };
+    }
+    const timeoutMs = installTimeoutMs();
+    const result = spawnSync(process.execPath, [installScript], {
+      cwd: pkgDir,
+      timeout: timeoutMs,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: false,
+    });
+    const spawnError = result.error as NodeJS.ErrnoException | undefined;
+    if (spawnError?.code === 'ETIMEDOUT') {
+      return { status: 'unavailable', detail: `tree-sitter-cli install timed out after ${timeoutMs}ms` };
+    }
+    const binary = selectTreeSitterBinary(pkgDir);
+    if (result.status === 0 && binary) return { status: 'provisioned' };
+    if (result.status === 0) {
+      const stderr = result.stderr?.trim();
+      return {
+        status: 'unavailable',
+        detail: stderr
+          ? `tree-sitter-cli install exited 0 without producing a binary: ${stderr}`
+          : 'tree-sitter-cli install exited 0 without producing a binary',
+      };
+    }
+    return {
+      status: 'unavailable',
+      detail: spawnError?.message ?? (result.stderr?.trim() || `tree-sitter-cli install exited with ${result.status}`),
+    };
+  } catch (error) {
+    return { status: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
+  }
+}
 
 /**
  * Platform-specific manual-install instructions, surfaced as the PRIMARY ABORT
@@ -161,13 +212,13 @@ function runBunInstaller(): void {
   if (IS_WINDOWS) {
     execSync('powershell -c "irm bun.sh/install.ps1 | iex"', {
       stdio: 'pipe',
-      timeout: INSTALL_TIMEOUT_MS,
+      timeout: installTimeoutMs(),
       shell: process.env.ComSpec ?? 'cmd.exe',
     });
   } else {
     execSync('curl -fsSL https://bun.sh/install | bash', {
       stdio: 'pipe',
-      timeout: INSTALL_TIMEOUT_MS,
+      timeout: installTimeoutMs(),
       shell: '/bin/bash',
     });
   }
@@ -199,13 +250,13 @@ function runUvInstaller(): void {
   if (IS_WINDOWS) {
     execSync('powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"', {
       stdio: 'pipe',
-      timeout: INSTALL_TIMEOUT_MS,
+      timeout: installTimeoutMs(),
       shell: process.env.ComSpec ?? 'cmd.exe',
     });
   } else {
     execSync('curl -LsSf https://astral.sh/uv/install.sh | sh', {
       stdio: 'pipe',
-      timeout: INSTALL_TIMEOUT_MS,
+      timeout: installTimeoutMs(),
       shell: '/bin/bash',
     });
   }
@@ -440,7 +491,7 @@ export async function installPluginDependencies(targetDir: string, bunPath: stri
     new Promise<void>((resolve, reject) => {
       exec(`${bunCmd} install --frozen-lockfile --ignore-scripts`, {
         cwd: targetDir,
-        timeout: INSTALL_TIMEOUT_MS,
+        timeout: installTimeoutMs(),
         maxBuffer: 16 * 1024 * 1024,
         ...(IS_WINDOWS ? { shell: process.env.ComSpec ?? 'cmd.exe' } : {}),
       }, (error, stdout, stderr) =>
@@ -455,6 +506,7 @@ export async function installPluginDependencies(targetDir: string, bunPath: stri
     throw new Error(`bun install failed in ${targetDir}\n${describeExecError(err)}`);
   }
 
+  ensureTreeSitterCliBinary(targetDir);
   verifyCriticalModules(targetDir);
 }
 
