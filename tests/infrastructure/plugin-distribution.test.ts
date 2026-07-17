@@ -489,7 +489,7 @@ describe('Spawn-Contract Templating - Rule A shell resolution matrix', () => {
     try {
       for (const { command } of claudeCommands()) {
         const { stdout } = shellEval(instrument(command), { HOME: home });
-        // ls -dt yields a trailing slash; the hook trims it via _R="${_R%/}".
+        // Cache enumeration may yield a trailing slash; the hook trims via _R="${_R%/}".
         expect(stdout).toContain(`RESOLVED=${cacheRoot}`);
       }
     } finally {

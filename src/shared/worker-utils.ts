@@ -216,9 +216,33 @@ function candidateWorkerScriptPath(root: string): string {
   return path.join(pluginRoot, 'scripts', 'worker-service.cjs');
 }
 
-function cacheWorkerScriptCandidates(): string[] {
-  const pluginsRoot = path.dirname(path.dirname(MARKETPLACE_ROOT));
-  const cacheRoot = path.join(pluginsRoot, 'cache', 'thedotmack', 'claude-mem');
+/**
+ * Parse a cache version directory name like "13.11.0" into a comparable key.
+ * Unparseable names sort lowest. Exported for unit tests (#3298).
+ */
+export function parseCacheVersionKey(name: string): [number, number, number] {
+  const match = path.basename(name).match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return [0, 0, 0];
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * Descending semver compare on version directory paths/names (newest first).
+ * Filesystem mtime is not used: install write order can make an older version
+ * directory newer than its successor (#3298).
+ */
+export function compareCacheVersionNamesDesc(a: string, b: string): number {
+  const [aMaj, aMin, aPat] = parseCacheVersionKey(a);
+  const [bMaj, bMin, bPat] = parseCacheVersionKey(b);
+  return bMaj - aMaj || bMin - aMin || bPat - aPat;
+}
+
+/**
+ * List worker-service.cjs candidates under a plugin cache root, highest semver
+ * first. Exported so tests can exercise the #3298 resolver without depending on
+ * the process-wide MARKETPLACE_ROOT snapshot.
+ */
+export function listCacheWorkerScriptCandidates(cacheRoot: string): string[] {
   try {
     return readdirSync(cacheRoot)
       .filter(name => /^\d/.test(name))
@@ -230,11 +254,17 @@ function cacheWorkerScriptCandidates(): string[] {
           return false;
         }
       })
-      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+      .sort(compareCacheVersionNamesDesc)
       .map(candidateWorkerScriptPath);
   } catch {
     return [];
   }
+}
+
+function cacheWorkerScriptCandidates(): string[] {
+  const pluginsRoot = path.dirname(path.dirname(MARKETPLACE_ROOT));
+  const cacheRoot = path.join(pluginsRoot, 'cache', 'thedotmack', 'claude-mem');
+  return listCacheWorkerScriptCandidates(cacheRoot);
 }
 
 /**
