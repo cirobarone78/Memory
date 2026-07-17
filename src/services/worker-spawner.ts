@@ -7,6 +7,7 @@ import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
 import {
   cleanStalePidFile,
   getPlatformTimeout,
+  removePidFile,
   spawnDaemon,
   touchPidFile,
 } from './infrastructure/ProcessManager.js';
@@ -95,8 +96,15 @@ export async function ensureWorkerStarted(
       logger.info('SYSTEM', 'Worker became healthy while waiting on live PID');
       return ready ? 'ready' : 'warming';
     }
-    logger.warn('SYSTEM', 'Live PID detected but worker did not become healthy before timeout — likely still starting');
-    return 'warming';
+    // Port health is the source of truth (#3224): a "live" PID that never
+    // answers /api/health is stale (dead process, PID reuse, or a non-worker).
+    // Returning 'warming' here permanently blocks self-heal on Windows when the
+    // PID file is wrong. Clear it and continue to the spawn path below.
+    logger.warn(
+      'SYSTEM',
+      'PID file claims a live process but worker port never became healthy — clearing PID and continuing spawn'
+    );
+    removePidFile();
   }
 
   if (await waitForHealth(port, 1000)) {
