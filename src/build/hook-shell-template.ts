@@ -17,7 +17,7 @@
  * The fallback chain ORDER is contractual and must not change:
  *   1. ${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}   (host-injected env)
  *   2. (mcp only) $PWD/plugin, $PWD               (repo/dev checkout)
- *   3. cache directories (newest first via `ls -dt`)
+ *   3. cache directories (highest semver first; not mtime — see #3298)
  *   4. $_C/plugins/marketplaces/thedotmack/plugin (marketplace install)
  */
 
@@ -50,9 +50,9 @@ export interface ShellTemplateOptions {
    */
   mcpExtraCandidates?: string[];
   /**
-   * MCP-only: additional cache roots tried (newest first) BEFORE the Claude
-   * cache root (e.g. Codex caches). Each entry is the cache root WITHOUT the
-   * version-glob suffix (/[0-9]asterisk/), which the generator appends
+   * MCP-only: additional cache roots tried (highest semver first) BEFORE the
+   * Claude cache root (e.g. Codex caches). Each entry is the cache root WITHOUT
+   * the version-glob suffix (/[0-9]asterisk/), which the generator appends
    * uniformly. Ignored for non-mcp hosts.
    */
   mcpExtraCacheRoots?: string[];
@@ -122,7 +122,11 @@ function candidateBlock(options: ShellTemplateOptions): string {
   const allGlobs = [...extraCacheRoots, '$_C/plugins/cache/thedotmack/claude-mem']
     .map((root) => `"${root}"/[0-9]*/`)
     .join(' ');
-  lines.push(`ls -dt ${allGlobs} 2>/dev/null;`);
+  // Highest semver first. Do not use `ls -dt` (mtime): install write order can
+  // make an older version directory newer than its successor (#3298).
+  lines.push(
+    `ls -d ${allGlobs} 2>/dev/null | awk -F/ '{n=$NF; if (n=="") n=$(NF-1); print n "\\t" $0}' | sort -t. -k1,1nr -k2,2nr -k3,3nr | cut -f2-;`,
+  );
   lines.push(`printf '%s\\n' "$_C/plugins/marketplaces/thedotmack/plugin";`);
 
   // The MCP loop trims a trailing slash inline; the hook loop trims via _R="${_R%/}".
@@ -168,7 +172,7 @@ function shTokenToNode(token: string): string {
  * the same plugin-root discovery in pure Node — no shell dependency — then
  * spawns the resolved server and forwards signals. The candidate order mirrors
  * the POSIX prelude's: $CLAUDE_PLUGIN_ROOT/$PLUGIN_ROOT, mcpExtraCandidates,
- * mtime-sorted cache roots, then the marketplace install dir.
+ * semver-sorted cache roots (highest first), then the marketplace install dir.
  *
  * Only `requireFile`, `notFoundMessage`, and the mcp* candidate fields are
  * consumed. `trailingCommand`, `extraEnv`, `trailingJson`, and the cygpath
@@ -198,7 +202,7 @@ function buildMcpNodeLauncher(options: ShellTemplateOptions): string {
     `const C=process.env.CLAUDE_CONFIG_DIR||p.join(h,'.claude');` +
     `const E=process.env.CLAUDE_PLUGIN_ROOT||process.env.PLUGIN_ROOT||'';` +
     `const d=process.cwd();` +
-    `const L=x=>{try{return f.readdirSync(x).filter(n=>/^\\d/.test(n)).map(n=>p.join(x,n)).filter(z=>{try{return f.statSync(z).isDirectory()}catch{return false}}).sort((a,b)=>f.statSync(b).mtimeMs-f.statSync(a).mtimeMs)}catch{return[]}};` +
+    `const L=x=>{try{return f.readdirSync(x).filter(n=>/^\\d/.test(n)).map(n=>p.join(x,n)).filter(z=>{try{return f.statSync(z).isDirectory()}catch{return false}}).sort((a,b)=>{const v=s=>{const m=p.basename(s).match(/^(\\d+)\\.(\\d+)\\.(\\d+)/);return m?[+m[1],+m[2],+m[3]]:[0,0,0]};const A=v(a),B=v(b);return B[0]-A[0]||B[1]-A[1]||B[2]-A[2]})}catch{return[]}};` +
     `const K=[${kParts}].filter(Boolean);` +
     `let R=null;` +
     `for(const k of K){const r=f.existsSync(p.join(k,'plugin','scripts'))?p.join(k,'plugin'):k;if(f.existsSync(p.join(r,'scripts',${require}))){R=r;break}}` +
@@ -237,7 +241,7 @@ export function buildCodexWindowsCommand(
     "const roots=[];",
     "for(const v of [process.env.CLAUDE_PLUGIN_ROOT,process.env.PLUGIN_ROOT])if(v)roots.push(v);",
     "const cache=p.join(C,'plugins','cache','thedotmack','claude-mem');",
-    "try{roots.push(...fs.readdirSync(cache).filter(n=>{const ch=n.charAt(0);return ch>='0'&&ch<='9'}).map(n=>p.join(cache,n)).filter(r=>{try{return fs.statSync(r).isDirectory()}catch{return false}}).sort((a,b)=>fs.statSync(b).mtimeMs-fs.statSync(a).mtimeMs))}catch{}",
+    "try{roots.push(...fs.readdirSync(cache).filter(n=>{const ch=n.charAt(0);return ch>='0'&&ch<='9'}).map(n=>p.join(cache,n)).filter(r=>{try{return fs.statSync(r).isDirectory()}catch{return false}}).sort((a,b)=>{const v=s=>{const m=p.basename(s).match(/^(\\d+)\\.(\\d+)\\.(\\d+)/);return m?[+m[1],+m[2],+m[3]]:[0,0,0]};const A=v(a),B=v(b);return B[0]-A[0]||B[1]-A[1]||B[2]-A[2]})}catch{}",
     "roots.push(p.join(C,'plugins','marketplaces','thedotmack','plugin'));",
     "let R=null;",
     "for(const k of roots){const r=fs.existsSync(p.join(k,'plugin','scripts'))?p.join(k,'plugin'):k;if(fs.existsSync(p.join(r,'scripts','bun-runner.js'))&&fs.existsSync(p.join(r,'scripts','worker-service.cjs'))){R=r;break}}",
